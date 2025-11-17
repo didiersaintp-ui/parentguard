@@ -1,0 +1,104 @@
+{
+  "dashboard": {
+    "title": "ParentGuard System Overview",
+    "tags": ["parentguard", "overview"],
+    "timezone": "browser",
+    "panels": [
+      {
+        "title": "API Request Rate",
+        "targets": [
+          {
+            "expr": "sum(rate(http_requests_total[5m])) by (service)",
+            "legendFormat": "{{service}}"
+          }
+        ],
+        "type": "graph"
+      },
+      {
+        "title": "API Error Rate",
+        "targets": [
+          {
+            "expr": "sum(rate(http_requests_total{status=~\"5..\"}[5m])) / sum(rate(http_requests_total[5m])) * 100",
+            "legendFormat": "Error %"
+          }
+        ],
+        "type": "graph"
+      },
+      {
+        "title": "API Latency (p95)",
+        "targets": [
+          {
+            "expr": "histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m]))",
+            "legendFormat": "p95"
+          }
+        ],
+        "type": "graph"
+      },
+      {
+        "title": "DNS Queries/sec",
+        "targets": [
+          {
+            "expr": "sum(rate(coredns_dns_requests_total[1m]))",
+            "legendFormat": "QPS"
+          }
+        ],
+        "type": "graph"
+      },
+      {
+        "title": "VPN Active Connections",
+        "targets": [
+          {
+            "expr": "sum(wireguard_active_connections)",
+            "legendFormat": "Connections"
+          }
+        ],
+        "type": "graph"
+      },
+      {
+        "title": "Database Connections",
+        "targets": [
+          {
+            "expr": "pg_stat_database_numbackends",
+            "legendFormat": "{{datname}}"
+          }
+        ],
+        "type": "graph"
+      },
+      {
+        "title": "Redis Memory Usage",
+        "targets": [
+          {
+            "expr": "redis_memory_used_bytes / redis_memory_max_bytes * 100",
+            "legendFormat": "Memory %"
+          }
+        ],
+        "type": "graph"
+      },
+      {
+        "title": "Pod CPU Usage",
+        "targets": [
+          {
+            "expr": "sum(rate(container_cpu_usage_seconds_total{namespace=\"parentguard\"}[5m])) by (pod)",
+            "legendFormat": "{{pod}}"
+          }
+        ],
+        "type": "graph"
+      },
+      {
+        "title": "Pod Memory Usage",
+        "targets": [
+          {
+            "expr": "sum(container_memory_usage_bytes{namespace=\"parentguard\"}) by (pod) / 1024 / 1024 / 1024",
+            "legendFormat": "{{pod}} GB"
+          }
+        ],
+        "type": "graph"
+      }
+    ],
+    "refresh": "30s",
+    "time": {
+      "from": "now-6h",
+      "to": "now"
+    }
+  }
+}

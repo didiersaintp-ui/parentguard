@@ -1,0 +1,217 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dns-resolver
+  namespace: parentguard
+  labels:
+    app: dns-resolver
+    tier: network
+spec:
+  replicas: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 2
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: dns-resolver
+  template:
+    metadata:
+      labels:
+        app: dns-resolver
+        tier: network
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9153"
+    spec:
+      serviceAccountName: dns-resolver
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        fsGroup: 1001
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                  - key: app
+                    operator: In
+                    values:
+                      - dns-resolver
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: coredns
+          image: dns-resolver:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-conf", "/etc/coredns/Corefile"]
+          ports:
+            - name: dns
+              containerPort: 53
+              protocol: UDP
+            - name: dns-tcp
+              containerPort: 53
+              protocol: TCP
+            - name: metrics
+              containerPort: 9153
+              protocol: TCP
+          env:
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: redis-credentials
+                  key: url
+            - name: POSTGRES_URL
+              valueFrom:
+                secretKeyRef:
+                  name: database-credentials
+                  key: url
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: metrics
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: config
+              mountPath: /etc/coredns
+              readOnly: true
+            - name: blocklists
+              mountPath: /etc/coredns/blocklists
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: coredns-config
+        - name: blocklists
+          configMap:
+            name: dns-blocklists
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dns-resolver
+  namespace: parentguard
+  labels:
+    app: dns-resolver
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
+    service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  ports:
+    - port: 53
+      targetPort: dns
+      protocol: UDP
+      name: dns-udp
+    - port: 53
+      targetPort: dns-tcp
+      protocol: TCP
+      name: dns-tcp
+  selector:
+    app: dns-resolver
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dns-resolver
+  namespace: parentguard
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/parentguard-dns-resolver-irsa
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-config
+  namespace: parentguard
+data:
+  Corefile: |
+    .:53 {
+        errors
+        health {
+            lameduck 5s
+        }
+        ready
+        prometheus :9153
+
+        # Custom blocklist plugin
+        blocklist {
+            backend redis://${REDIS_URL}
+            database postgres://${POSTGRES_URL}
+            reload 1h
+        }
+
+        # Forward to upstream DNS
+        forward . 1.1.1.1 8.8.8.8 {
+            max_concurrent 1000
+            expire 10s
+            policy random
+        }
+
+        cache 3600 {
+            success 10000
+            denial 1000
+        }
+
+        loop
+        reload 30s
+        loadbalance
+
+        log {
+            class error
+        }
+    }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: dns-resolver
+  namespace: parentguard
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: dns-resolver
+  minReplicas: 5
+  maxReplicas: 100
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+    - type: Pods
+      pods:
+        metric:
+          name: coredns_dns_requests_total
+        target:
+          type: AverageValue
+          averageValue: "500"
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: dns-resolver
+  namespace: parentguard
+spec:
+  minAvailable: 3
+  selector:
+    matchLabels:
+      app: dns-resolver

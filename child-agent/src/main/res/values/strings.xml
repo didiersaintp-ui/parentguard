@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ParentGuard Agent</string>
+
+    <!-- Accessibility Service -->
+    <string name="accessibility_service_description">
+        ParentGuard monitors app usage to enforce screen time limits set by parents.
+        \n\nThis service only collects:
+        \n• App package names
+        \n• Timestamps of app launches
+        \n\nWe DO NOT collect text content, passwords, or sensitive information.
+        \n\nYour privacy is protected. Parents must explicitly enable this feature.
+    </string>
+
+    <!-- Permissions -->
+    <string name="permission_usage_stats_title">App Usage Access</string>
+    <string name="permission_usage_stats_description">
+        ParentGuard needs access to app usage statistics to enforce screen time limits.
+        This is our primary monitoring method using official Android APIs.
+    </string>
+
+    <string name="permission_overlay_title">Display Over Other Apps</string>
+    <string name="permission_overlay_description">
+        Required to show time limit warnings and app blocking screens when limits are reached.
+    </string>
+
+    <string name="permission_device_admin_title">Device Administrator</string>
+    <string name="permission_device_admin_description">
+        Helps prevent easy removal of parental controls. Parents can disable this at any time.
+    </string>
+
+    <string name="permission_location_title">Location Access</string>
+    <string name="permission_location_description">
+        Allows parents to track device location for safety and geofence monitoring.
+    </string>
+
+    <!-- Notifications -->
+    <string name="notification_monitoring_title">ParentGuard Active</string>
+    <string name="notification_monitoring_text">Monitoring is active</string>
+
+    <string name="notification_location_title">Location Tracking</string>
+    <string name="notification_location_text">Sharing location with parents</string>
+
+    <string name="notification_time_warning_title">Time Limit Warning</string>
+    <string name="notification_time_warning_text">%d minutes remaining</string>
+
+    <!-- Enforcement -->
+    <string name="blocked_app_title">App Blocked</string>
+    <string name="blocked_app_message">This app is blocked by parental controls</string>
+    <string name="blocked_time_limit_message">You have reached your time limit for this app</string>
+    <string name="request_more_time">Request More Time</string>
+    <string name="go_home">Go Home</string>
+
+    <!-- Setup -->
+    <string name="setup_title">ParentGuard Setup</string>
+    <string name="setup_scan_qr">Scan QR code from parent app</string>
+    <string name="setup_permissions">Grant Required Permissions</string>
+    <string name="setup_complete">Setup Complete!</string>
+
+    <!-- Errors -->
+    <string name="error_no_connection">No internet connection</string>
+    <string name="error_pairing_failed">Pairing failed. Please try again.</string>
+    <string name="error_permission_denied">Permission required for ParentGuard to work</string>
+</resources>

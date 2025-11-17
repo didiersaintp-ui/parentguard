@@ -1,0 +1,291 @@
+name: iOS CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios.yml'
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - 'ios/**'
+
+env:
+  XCODE_VERSION: '15.2'
+  IOS_SCHEME: ParentGuard
+  IOS_WORKSPACE: ios/ParentGuard.xcworkspace
+  IOS_DESTINATION: 'platform=iOS Simulator,name=iPhone 15 Pro,OS=17.2'
+
+jobs:
+  lint-and-test:
+    name: Lint and Test
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Select Xcode version
+        run: sudo xcode-select -s /Applications/Xcode_${{ env.XCODE_VERSION }}.app/Contents/Developer
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v3
+        with:
+          path: ios/Pods
+          key: ${{ runner.os }}-pods-${{ hashFiles('**/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-pods-
+
+      - name: Install CocoaPods dependencies
+        working-directory: ios
+        run: pod install
+
+      - name: Run SwiftLint
+        working-directory: ios
+        run: |
+          if which swiftlint >/dev/null; then
+            swiftlint lint --strict
+          else
+            echo "SwiftLint not installed, installing..."
+            brew install swiftlint
+            swiftlint lint --strict
+          fi
+
+      - name: Run unit tests
+        working-directory: ios
+        run: |
+          xcodebuild test \
+            -workspace "${{ env.IOS_WORKSPACE }}" \
+            -scheme "${{ env.IOS_SCHEME }}" \
+            -destination "${{ env.IOS_DESTINATION }}" \
+            -enableCodeCoverage YES \
+            -resultBundlePath TestResults \
+            | xcpretty
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: test-results
+          path: ios/TestResults
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v3
+        with:
+          files: ./ios/TestResults/Coverage.profdata
+          flags: ios
+          name: ios-coverage
+
+  ui-tests:
+    name: UI Tests
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Select Xcode version
+        run: sudo xcode-select -s /Applications/Xcode_${{ env.XCODE_VERSION }}.app/Contents/Developer
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v3
+        with:
+          path: ios/Pods
+          key: ${{ runner.os }}-pods-${{ hashFiles('**/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-pods-
+
+      - name: Install CocoaPods dependencies
+        working-directory: ios
+        run: pod install
+
+      - name: Run UI tests
+        working-directory: ios
+        run: |
+          xcodebuild test \
+            -workspace "${{ env.IOS_WORKSPACE }}" \
+            -scheme "${{ env.IOS_SCHEME }}" \
+            -destination "${{ env.IOS_DESTINATION }}" \
+            -testPlan UITests \
+            -resultBundlePath UITestResults \
+            | xcpretty
+
+      - name: Upload UI test results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: ui-test-results
+          path: ios/UITestResults
+
+  build:
+    name: Build IPA
+    runs-on: macos-14
+    needs: [lint-and-test]
+    if: github.event_name == 'push'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Select Xcode version
+        run: sudo xcode-select -s /Applications/Xcode_${{ env.XCODE_VERSION }}.app/Contents/Developer
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v3
+        with:
+          path: ios/Pods
+          key: ${{ runner.os }}-pods-${{ hashFiles('**/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-pods-
+
+      - name: Install CocoaPods dependencies
+        working-directory: ios
+        run: pod install
+
+      - name: Install Apple certificates and provisioning profiles
+        env:
+          CERTIFICATES_P12: ${{ secrets.CERTIFICATES_P12 }}
+          CERTIFICATES_PASSWORD: ${{ secrets.CERTIFICATES_PASSWORD }}
+          PROVISIONING_PROFILE: ${{ secrets.PROVISIONING_PROFILE }}
+        run: |
+          # Create temporary keychain
+          security create-keychain -p "${{ secrets.KEYCHAIN_PASSWORD }}" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "${{ secrets.KEYCHAIN_PASSWORD }}" build.keychain
+          security set-keychain-settings -t 3600 -u build.keychain
+
+          # Import certificates
+          echo "$CERTIFICATES_P12" | base64 --decode > certificate.p12
+          security import certificate.p12 -k build.keychain -P "$CERTIFICATES_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "${{ secrets.KEYCHAIN_PASSWORD }}" build.keychain
+
+          # Install provisioning profile
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          echo "$PROVISIONING_PROFILE" | base64 --decode > ~/Library/MobileDevice/Provisioning\ Profiles/profile.mobileprovision
+
+      - name: Increment build number
+        working-directory: ios
+        run: |
+          BUILD_NUMBER=${{ github.run_number }}
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" ParentGuard/Info.plist
+
+      - name: Build archive
+        working-directory: ios
+        run: |
+          xcodebuild archive \
+            -workspace "${{ env.IOS_WORKSPACE }}" \
+            -scheme "${{ env.IOS_SCHEME }}" \
+            -archivePath build/ParentGuard.xcarchive \
+            -configuration Release \
+            CODE_SIGN_IDENTITY="${{ secrets.CODE_SIGN_IDENTITY }}" \
+            PROVISIONING_PROFILE_SPECIFIER="${{ secrets.PROVISIONING_PROFILE_SPECIFIER }}" \
+            | xcpretty
+
+      - name: Export IPA
+        working-directory: ios
+        run: |
+          xcodebuild -exportArchive \
+            -archivePath build/ParentGuard.xcarchive \
+            -exportPath build \
+            -exportOptionsPlist ExportOptions.plist \
+            | xcpretty
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: ParentGuard.ipa
+          path: ios/build/ParentGuard.ipa
+
+      - name: Clean up keychain
+        if: always()
+        run: |
+          security delete-keychain build.keychain
+
+  deploy-testflight:
+    name: Deploy to TestFlight
+    runs-on: macos-14
+    needs: build
+    if: github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main'
+    environment:
+      name: testflight
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download IPA artifact
+        uses: actions/download-artifact@v3
+        with:
+          name: ParentGuard.ipa
+          path: ./
+
+      - name: Upload to TestFlight
+        env:
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+        run: |
+          # Install App Store Connect API key
+          mkdir -p ~/.appstoreconnect/private_keys
+          echo "$APP_STORE_CONNECT_API_KEY" > ~/.appstoreconnect/private_keys/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8
+
+          # Upload to TestFlight
+          xcrun altool --upload-app \
+            --type ios \
+            --file ParentGuard.ipa \
+            --apiKey "$APP_STORE_CONNECT_API_KEY_ID" \
+            --apiIssuer "$APP_STORE_CONNECT_API_ISSUER_ID"
+
+      - name: Notify deployment
+        if: always()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          text: 'iOS app uploaded to TestFlight: ${{ job.status }}'
+          webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+
+  app-store-submission:
+    name: Prepare App Store Submission
+    runs-on: macos-14
+    needs: deploy-testflight
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: app-store
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Create submission checklist
+        run: |
+          cat << EOF > SUBMISSION_CHECKLIST.md
+          # App Store Submission Checklist
+
+          - [ ] TestFlight testing completed
+          - [ ] Screenshots updated
+          - [ ] App Store description updated
+          - [ ] Privacy policy URL verified
+          - [ ] Age rating confirmed (COPPA compliant)
+          - [ ] In-app purchases configured (if any)
+          - [ ] Release notes prepared
+          - [ ] Support URL verified
+          - [ ] Marketing materials ready
+
+          **Build Version:** ${{ github.run_number }}
+          **Git SHA:** ${{ github.sha }}
+          **Date:** $(date)
+          EOF
+
+      - name: Upload checklist
+        uses: actions/upload-artifact@v3
+        with:
+          name: app-store-checklist
+          path: SUBMISSION_CHECKLIST.md
+
+      - name: Notify manual approval needed
+        uses: 8398a7/action-slack@v3
+        with:
+          status: 'success'
+          text: 'iOS build ready for App Store submission. Manual review required.'
+          webhook_url: ${{ secrets.SLACK_WEBHOOK }}

@@ -1,0 +1,362 @@
+name: Android CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'android/**'
+      - '.github/workflows/android.yml'
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - 'android/**'
+
+env:
+  JAVA_VERSION: '17'
+  JAVA_DISTRIBUTION: 'temurin'
+  TARGET_API_LEVEL: 35  # Google Play requirement for 2025
+
+jobs:
+  lint-and-test:
+    name: Lint and Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v3
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Validate target API level
+        working-directory: android
+        run: |
+          TARGET_SDK=$(grep "targetSdk" app/build.gradle.kts | grep -oP '\d+')
+          if [ "$TARGET_SDK" -lt "${{ env.TARGET_API_LEVEL }}" ]; then
+            echo "Error: targetSdk ($TARGET_SDK) must be at least ${{ env.TARGET_API_LEVEL }} for Google Play"
+            exit 1
+          fi
+          echo "Target SDK: $TARGET_SDK ✓"
+
+      - name: Run ktlint
+        working-directory: android
+        run: ./gradlew ktlintCheck
+
+      - name: Run lint
+        working-directory: android
+        run: ./gradlew lintDebug
+
+      - name: Upload lint results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: lint-results
+          path: android/app/build/reports/lint-results-debug.html
+
+      - name: Run unit tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Generate coverage report
+        working-directory: android
+        run: ./gradlew jacocoTestReport
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v3
+        with:
+          files: ./android/app/build/reports/jacoco/jacocoTestReport/jacocoTestReport.xml
+          flags: android
+          name: android-coverage
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: test-results
+          path: android/app/build/reports/tests/
+
+  instrumented-tests:
+    name: Instrumented Tests
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        api-level: [30, 33, 34]
+        target: [google_apis]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v3
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: AVD cache
+        uses: actions/cache@v3
+        id: avd-cache
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-${{ matrix.api-level }}-${{ matrix.target }}
+
+      - name: Create AVD and run tests
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          target: ${{ matrix.target }}
+          arch: x86_64
+          profile: Pixel 6
+          script: cd android && ./gradlew connectedDebugAndroidTest --stacktrace
+
+      - name: Upload instrumented test results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: instrumented-test-results-api${{ matrix.api-level }}
+          path: android/app/build/reports/androidTests/
+
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+
+      - name: Run dependency check
+        working-directory: android
+        run: ./gradlew dependencyCheckAnalyze
+
+      - name: Upload dependency check report
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: dependency-check-report
+          path: android/app/build/reports/dependency-check-report.html
+
+  build:
+    name: Build APK/AAB
+    runs-on: ubuntu-latest
+    needs: [lint-and-test, security-scan]
+    if: github.event_name == 'push'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v3
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Decode keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > android/app/keystore.jks
+
+      - name: Build release APK
+        working-directory: android
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew assembleRelease \
+            -Pandroid.injected.signing.store.file=keystore.jks \
+            -Pandroid.injected.signing.store.password=$KEYSTORE_PASSWORD \
+            -Pandroid.injected.signing.key.alias=$KEY_ALIAS \
+            -Pandroid.injected.signing.key.password=$KEY_PASSWORD
+
+      - name: Build release AAB
+        working-directory: android
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew bundleRelease \
+            -Pandroid.injected.signing.store.file=keystore.jks \
+            -Pandroid.injected.signing.store.password=$KEYSTORE_PASSWORD \
+            -Pandroid.injected.signing.key.alias=$KEY_ALIAS \
+            -Pandroid.injected.signing.key.password=$KEY_PASSWORD
+
+      - name: Clean up keystore
+        if: always()
+        run: rm -f android/app/keystore.jks
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v3
+        with:
+          name: app-release.apk
+          path: android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Upload AAB
+        uses: actions/upload-artifact@v3
+        with:
+          name: app-release.aab
+          path: android/app/build/outputs/bundle/release/app-release.aab
+
+  deploy-internal:
+    name: Deploy to Play Store Internal Track
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/develop'
+    environment:
+      name: play-store-internal
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download AAB
+        uses: actions/download-artifact@v3
+        with:
+          name: app-release.aab
+          path: ./
+
+      - name: Set up Google Play service account
+        env:
+          PLAY_STORE_SERVICE_ACCOUNT: ${{ secrets.PLAY_STORE_SERVICE_ACCOUNT }}
+        run: |
+          echo "$PLAY_STORE_SERVICE_ACCOUNT" > service-account.json
+
+      - name: Upload to Play Store Internal Track
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJson: service-account.json
+          packageName: com.parentguard.app
+          releaseFiles: app-release.aab
+          track: internal
+          status: completed
+          whatsNewDirectory: android/release-notes/
+
+      - name: Clean up service account
+        if: always()
+        run: rm -f service-account.json
+
+      - name: Notify deployment
+        if: always()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          text: 'Android app uploaded to Play Store Internal Track: ${{ job.status }}'
+          webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+
+  deploy-beta:
+    name: Deploy to Play Store Beta Track
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: play-store-beta
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download AAB
+        uses: actions/download-artifact@v3
+        with:
+          name: app-release.aab
+          path: ./
+
+      - name: Set up Google Play service account
+        env:
+          PLAY_STORE_SERVICE_ACCOUNT: ${{ secrets.PLAY_STORE_SERVICE_ACCOUNT }}
+        run: |
+          echo "$PLAY_STORE_SERVICE_ACCOUNT" > service-account.json
+
+      - name: Upload to Play Store Beta Track
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJson: service-account.json
+          packageName: com.parentguard.app
+          releaseFiles: app-release.aab
+          track: beta
+          status: completed
+          whatsNewDirectory: android/release-notes/
+          userFraction: 0.2  # Gradual rollout to 20% of users
+
+      - name: Clean up service account
+        if: always()
+        run: rm -f service-account.json
+
+      - name: Create production checklist
+        run: |
+          cat << EOF > PRODUCTION_CHECKLIST.md
+          # Play Store Production Checklist
+
+          - [ ] Beta testing completed
+          - [ ] User feedback reviewed
+          - [ ] Crash rate acceptable (<0.5%)
+          - [ ] Screenshots updated
+          - [ ] Store listing optimized
+          - [ ] Privacy policy URL verified
+          - [ ] Age rating confirmed (COPPA compliant)
+          - [ ] Target API level: ${{ env.TARGET_API_LEVEL }} ✓
+          - [ ] In-app purchases tested (if any)
+          - [ ] Release notes prepared
+          - [ ] Support channels ready
+
+          **Build Version:** ${{ github.run_number }}
+          **Git SHA:** ${{ github.sha }}
+          **Date:** $(date)
+          EOF
+
+      - name: Upload checklist
+        uses: actions/upload-artifact@v3
+        with:
+          name: production-checklist
+          path: PRODUCTION_CHECKLIST.md
+
+      - name: Notify deployment
+        if: always()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          text: 'Android app uploaded to Play Store Beta Track: ${{ job.status }}'
+          webhook_url: ${{ secrets.SLACK_WEBHOOK }}

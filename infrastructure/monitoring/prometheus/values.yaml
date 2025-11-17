@@ -1,0 +1,231 @@
+# Prometheus Helm Chart Values for ParentGuard
+
+server:
+  enabled: true
+  global:
+    scrape_interval: 15s
+    evaluation_interval: 15s
+    external_labels:
+      cluster: parentguard-prod
+      environment: production
+
+  retention: 30d
+  persistentVolume:
+    enabled: true
+    size: 100Gi
+    storageClass: gp3
+
+  resources:
+    requests:
+      cpu: 1000m
+      memory: 2Gi
+    limits:
+      cpu: 2000m
+      memory: 4Gi
+
+  ingress:
+    enabled: true
+    annotations:
+      kubernetes.io/ingress.class: nginx
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+    hosts:
+      - prometheus.parentguard.com
+    tls:
+      - secretName: prometheus-tls
+        hosts:
+          - prometheus.parentguard.com
+
+alertmanager:
+  enabled: true
+  persistentVolume:
+    enabled: true
+    size: 10Gi
+
+  config:
+    global:
+      resolve_timeout: 5m
+      slack_api_url: 'SLACK_WEBHOOK_URL'
+
+    route:
+      group_by: ['alertname', 'cluster', 'service']
+      group_wait: 10s
+      group_interval: 10s
+      repeat_interval: 12h
+      receiver: 'default'
+      routes:
+        - match:
+            severity: critical
+          receiver: 'critical-alerts'
+        - match:
+            severity: warning
+          receiver: 'warning-alerts'
+
+    receivers:
+      - name: 'default'
+        slack_configs:
+          - channel: '#alerts'
+            title: 'ParentGuard Alert'
+            text: '{{ range .Alerts }}{{ .Annotations.description }}{{ end }}'
+
+      - name: 'critical-alerts'
+        slack_configs:
+          - channel: '#critical-alerts'
+            title: 'CRITICAL: ParentGuard Alert'
+            text: '{{ range .Alerts }}{{ .Annotations.description }}{{ end }}'
+        pagerduty_configs:
+          - service_key: 'PAGERDUTY_SERVICE_KEY'
+
+      - name: 'warning-alerts'
+        slack_configs:
+          - channel: '#warning-alerts'
+            title: 'Warning: ParentGuard Alert'
+            text: '{{ range .Alerts }}{{ .Annotations.description }}{{ end }}'
+
+nodeExporter:
+  enabled: true
+  hostNetwork: true
+  hostPID: true
+
+kubeStateMetrics:
+  enabled: true
+
+pushgateway:
+  enabled: true
+
+serverFiles:
+  alerting_rules.yml:
+    groups:
+      - name: ParentGuard
+        rules:
+          # API Alerts
+          - alert: HighErrorRate
+            expr: rate(http_requests_total{status=~"5.."}[5m]) > 0.01
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              description: "High error rate detected: {{ $value }}"
+
+          - alert: HighLatency
+            expr: histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m])) > 0.5
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              description: "High API latency detected: {{ $value }}s"
+
+          # DNS Alerts
+          - alert: DNSHighLatency
+            expr: histogram_quantile(0.99, rate(coredns_dns_request_duration_seconds_bucket[5m])) > 0.1
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              description: "DNS latency high: {{ $value }}s"
+
+          # Database Alerts
+          - alert: DatabaseConnectionsHigh
+            expr: pg_stat_database_numbackends > 800
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              description: "Database connections high: {{ $value }}"
+
+          # VPN Alerts
+          - alert: VPNHighConnections
+            expr: wireguard_active_connections > 10000
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              description: "VPN active connections high: {{ $value }}"
+
+          # Pod Alerts
+          - alert: PodCrashLooping
+            expr: rate(kube_pod_container_status_restarts_total[15m]) > 0
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              description: "Pod {{ $labels.pod }} is crash looping"
+
+          - alert: PodNotReady
+            expr: kube_pod_status_phase{phase!="Running"} > 0
+            for: 15m
+            labels:
+              severity: warning
+            annotations:
+              description: "Pod {{ $labels.pod }} not ready for 15m"
+
+  prometheus.yml:
+    scrape_configs:
+      - job_name: 'kubernetes-apiservers'
+        kubernetes_sd_configs:
+          - role: endpoints
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name, __meta_kubernetes_endpoint_port_name]
+            action: keep
+            regex: default;kubernetes;https
+
+      - job_name: 'kubernetes-nodes'
+        kubernetes_sd_configs:
+          - role: node
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+
+      - job_name: 'kubernetes-pods'
+        kubernetes_sd_configs:
+          - role: pod
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: true
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+            action: replace
+            target_label: __metrics_path__
+            regex: (.+)
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: replace
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+
+      - job_name: 'backend'
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names:
+                - parentguard
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app]
+            action: keep
+            regex: backend
+
+      - job_name: 'dns-resolver'
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names:
+                - parentguard
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app]
+            action: keep
+            regex: dns-resolver
+
+      - job_name: 'vpn-gateway'
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names:
+                - parentguard
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app]
+            action: keep
+            regex: vpn-gateway

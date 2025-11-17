@@ -1,0 +1,1149 @@
+// ParentGuard - Complete Database Schema
+// Covers Sprints 1-12 with all features
+
+generator client {
+  provider = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  extensions = [timescaledb]
+}
+
+// ============================================================================
+// AUTHENTICATION & USER MANAGEMENT (Sprints 1-2)
+// ============================================================================
+
+enum UserRole {
+  PARENT
+  CHILD
+  ADMIN
+}
+
+enum AuthProvider {
+  LOCAL
+  GOOGLE
+  APPLE
+}
+
+model User {
+  id                String    @id @default(uuid())
+  email             String    @unique
+  emailVerified     Boolean   @default(false)
+  emailVerificationToken String?
+  emailVerificationExpiry DateTime?
+  passwordHash      String?   // Null for social auth users
+  role              UserRole
+  authProvider      AuthProvider @default(LOCAL)
+  providerId        String?   // External provider ID
+
+  // 2FA
+  twoFactorEnabled  Boolean   @default(false)
+  twoFactorSecret   String?
+
+  // Password Reset
+  passwordResetToken String?
+  passwordResetExpiry DateTime?
+
+  // Account Status
+  isActive          Boolean   @default(true)
+  isSuspended       Boolean   @default(false)
+  suspendedAt       DateTime?
+  suspendedReason   String?
+  deletedAt         DateTime? // Soft delete for GDPR
+
+  // Metadata
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  lastLoginAt       DateTime?
+
+  // Relations
+  refreshTokens     RefreshToken[]
+  sessions          Session[]
+  familyMemberships FamilyMember[]
+  childProfiles     ChildProfile[]  // If parent
+  sentRequests      Request[]       @relation("RequestSender")
+  receivedRequests  Request[]       @relation("RequestReceiver")
+  auditLogs         AuditLog[]
+  dataExports       DataExport[]
+  consentRecords    ConsentRecord[]
+  billingCustomer   BillingCustomer?
+
+  @@index([email])
+  @@index([role])
+  @@index([authProvider])
+  @@map("users")
+}
+
+model RefreshToken {
+  id          String    @id @default(uuid())
+  token       String    @unique
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt   DateTime
+  createdAt   DateTime  @default(now())
+  revokedAt   DateTime?
+  replacedBy  String?   // For token rotation
+
+  @@index([userId])
+  @@index([token])
+  @@map("refresh_tokens")
+}
+
+model Session {
+  id          String    @id @default(uuid())
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  token       String    @unique
+  ipAddress   String?
+  userAgent   String?
+  expiresAt   DateTime
+  createdAt   DateTime  @default(now())
+  lastActiveAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([token])
+  @@map("sessions")
+}
+
+// ============================================================================
+// FAMILY MANAGEMENT (Sprints 2-3)
+// ============================================================================
+
+model Family {
+  id            String    @id @default(uuid())
+  name          String
+  inviteCode    String    @unique // For family invitations
+  codeExpiresAt DateTime?
+
+  // Metadata
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  deletedAt     DateTime?
+
+  // Relations
+  members       FamilyMember[]
+  children      ChildProfile[]
+  policies      Policy[]
+  requests      Request[]
+  geofences     Geofence[]
+  subscriptions FamilySubscription[]
+
+  @@index([inviteCode])
+  @@map("families")
+}
+
+enum FamilyMemberRole {
+  OWNER
+  PARENT
+  CHILD
+}
+
+model FamilyMember {
+  id        String           @id @default(uuid())
+  familyId  String
+  family    Family           @relation(fields: [familyId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role      FamilyMemberRole
+
+  joinedAt  DateTime         @default(now())
+  leftAt    DateTime?
+
+  @@unique([familyId, userId])
+  @@index([familyId])
+  @@index([userId])
+  @@map("family_members")
+}
+
+model ChildProfile {
+  id          String    @id @default(uuid())
+  familyId    String
+  family      Family    @relation(fields: [familyId], references: [id], onDelete: Cascade)
+  parentId    String
+  parent      User      @relation(fields: [parentId], references: [id], onDelete: Cascade)
+
+  name        String
+  dateOfBirth DateTime
+  avatarUrl   String?
+
+  // Metadata
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  deletedAt   DateTime?
+
+  // Relations
+  devices     Device[]
+  policies    Policy[]
+  telemetry   TelemetryEvent[]
+  requests    Request[]
+  locations   LocationHistory[]
+
+  @@index([familyId])
+  @@index([parentId])
+  @@map("child_profiles")
+}
+
+// ============================================================================
+// DEVICE MANAGEMENT (Sprints 2-3, 10-11)
+// ============================================================================
+
+enum DevicePlatform {
+  ANDROID
+  IOS
+  WEB
+}
+
+enum DeviceStatus {
+  ACTIVE
+  PAIRED
+  UNPAIRED
+  SUSPENDED
+  TAMPERED
+}
+
+model Device {
+  id              String         @id @default(uuid())
+  childProfileId  String
+  childProfile    ChildProfile   @relation(fields: [childProfileId], references: [id], onDelete: Cascade)
+
+  // Device Info
+  deviceId        String         @unique // Unique device identifier
+  platform        DevicePlatform
+  osVersion       String
+  appVersion      String
+  deviceModel     String
+  deviceName      String
+
+  // Pairing
+  pairingToken    String?        @unique
+  pairingQrCode   String?
+  pairedAt        DateTime?
+
+  // Status
+  status          DeviceStatus   @default(UNPAIRED)
+  lastSyncAt      DateTime?
+  lastOnlineAt    DateTime?
+
+  // Samsung Knox
+  isKnoxDevice    Boolean        @default(false)
+  knoxVersion     String?
+  knoxLicenseKey  String?
+
+  // Security
+  isRooted        Boolean        @default(false)
+  isJailbroken    Boolean        @default(false)
+
+  // Metadata
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  deletedAt       DateTime?
+
+  // Relations
+  telemetry       TelemetryEvent[]
+  policyVersions  DevicePolicyVersion[]
+  tamperIncidents TamperIncident[]
+  locations       LocationHistory[]
+
+  @@index([childProfileId])
+  @@index([deviceId])
+  @@index([status])
+  @@map("devices")
+}
+
+// ============================================================================
+// POLICY ENGINE (Sprints 2-4)
+// ============================================================================
+
+enum PolicyType {
+  APP_TIME_LIMIT
+  DOWNTIME_SCHEDULE
+  APP_BLOCKING
+  CONTENT_FILTERING
+  LOCATION_RULE
+  PURCHASE_APPROVAL
+}
+
+enum PolicyStatus {
+  ACTIVE
+  INACTIVE
+  ARCHIVED
+}
+
+model Policy {
+  id              String         @id @default(uuid())
+  familyId        String
+  family          Family         @relation(fields: [familyId], references: [id], onDelete: Cascade)
+  childProfileId  String?        // Null = applies to all children
+  childProfile    ChildProfile?  @relation(fields: [childProfileId], references: [id], onDelete: Cascade)
+
+  name            String
+  description     String?
+  type            PolicyType
+  status          PolicyStatus   @default(ACTIVE)
+
+  // Policy Configuration (JSON)
+  config          Json           // Flexible configuration per policy type
+
+  // Versioning
+  version         Int            @default(1)
+  previousVersionId String?
+
+  // Schedule
+  effectiveFrom   DateTime?
+  effectiveUntil  DateTime?
+
+  // Priority (for conflict resolution)
+  priority        Int            @default(0)
+
+  // Metadata
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  createdBy       String         // User ID
+
+  // Relations
+  deviceVersions  DevicePolicyVersion[]
+  violations      PolicyViolation[]
+  auditLogs       PolicyAuditLog[]
+
+  @@index([familyId])
+  @@index([childProfileId])
+  @@index([type])
+  @@index([status])
+  @@map("policies")
+}
+
+// Track which policy version is on each device
+model DevicePolicyVersion {
+  id              String    @id @default(uuid())
+  deviceId        String
+  device          Device    @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  policyId        String
+  policy          Policy    @relation(fields: [policyId], references: [id], onDelete: Cascade)
+
+  version         Int
+  syncedAt        DateTime  @default(now())
+  acknowledgedAt  DateTime?
+
+  @@unique([deviceId, policyId])
+  @@index([deviceId])
+  @@index([policyId])
+  @@map("device_policy_versions")
+}
+
+model PolicyViolation {
+  id              String    @id @default(uuid())
+  policyId        String
+  policy          Policy    @relation(fields: [policyId], references: [id], onDelete: Cascade)
+
+  violationType   String
+  violationData   Json
+  deviceInfo      Json?
+
+  createdAt       DateTime  @default(now())
+  acknowledgedAt  DateTime?
+
+  @@index([policyId])
+  @@index([createdAt])
+  @@map("policy_violations")
+}
+
+model PolicyAuditLog {
+  id          String    @id @default(uuid())
+  policyId    String
+  policy      Policy    @relation(fields: [policyId], references: [id], onDelete: Cascade)
+
+  action      String    // CREATED, UPDATED, DELETED, ACTIVATED, DEACTIVATED
+  changes     Json?     // Before/after snapshot
+  performedBy String    // User ID
+
+  createdAt   DateTime  @default(now())
+
+  @@index([policyId])
+  @@index([createdAt])
+  @@map("policy_audit_logs")
+}
+
+// ============================================================================
+// TELEMETRY & USAGE MONITORING (Sprints 3-6)
+// ============================================================================
+
+enum TelemetryEventType {
+  APP_USAGE
+  SCREEN_TIME_SESSION
+  URL_VISIT
+  LOCATION_UPDATE
+  POLICY_VIOLATION
+  APP_INSTALL
+  APP_UNINSTALL
+}
+
+// TimescaleDB hypertable for high-throughput time-series data
+model TelemetryEvent {
+  id              BigInt            @id @default(autoincrement())
+  timestamp       DateTime          @default(now())
+
+  deviceId        String
+  device          Device            @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  childProfileId  String
+  childProfile    ChildProfile      @relation(fields: [childProfileId], references: [id], onDelete: Cascade)
+
+  eventType       TelemetryEventType
+
+  // Event-specific data
+  appId           String?
+  appName         String?
+  category        String?
+  duration        Int?              // In seconds
+  urlHash         String?           // Hashed for privacy
+  latitude        Float?
+  longitude       Float?
+  accuracy        Float?
+
+  // Raw event data (flexible schema)
+  eventData       Json?
+
+  // Metadata
+  batteryLevel    Int?
+  networkType     String?
+
+  @@index([deviceId, timestamp])
+  @@index([childProfileId, timestamp])
+  @@index([eventType, timestamp])
+  @@index([timestamp])
+  @@map("telemetry_events")
+}
+
+// Pre-aggregated statistics for faster queries
+model TelemetryAggregateDaily {
+  id              BigInt    @id @default(autoincrement())
+  date            DateTime  // Date without time
+
+  deviceId        String
+  childProfileId  String
+
+  appId           String?
+  category        String?
+
+  totalDuration   Int       // Total seconds
+  sessionCount    Int
+
+  // Metadata
+  createdAt       DateTime  @default(now())
+
+  @@unique([date, deviceId, appId, category])
+  @@index([date, childProfileId])
+  @@index([date, deviceId])
+  @@map("telemetry_aggregate_daily")
+}
+
+model TelemetryAggregateWeekly {
+  id              BigInt    @id @default(autoincrement())
+  weekStart       DateTime  // Monday of the week
+
+  deviceId        String
+  childProfileId  String
+
+  appId           String?
+  category        String?
+
+  totalDuration   Int
+  sessionCount    Int
+
+  createdAt       DateTime  @default(now())
+
+  @@unique([weekStart, deviceId, appId, category])
+  @@index([weekStart, childProfileId])
+  @@map("telemetry_aggregate_weekly")
+}
+
+// ============================================================================
+// REQUEST & APPROVAL SYSTEM (Sprint 5)
+// ============================================================================
+
+enum RequestType {
+  MORE_TIME
+  APP_UNLOCK
+  PURCHASE_APPROVAL
+  URL_WHITELIST
+  EXTENDED_BEDTIME
+}
+
+enum RequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+  CANCELLED
+}
+
+enum RequestPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+model Request {
+  id              String         @id @default(uuid())
+  familyId        String
+  family          Family         @relation(fields: [familyId], references: [id], onDelete: Cascade)
+  childProfileId  String
+  childProfile    ChildProfile   @relation(fields: [childProfileId], references: [id], onDelete: Cascade)
+
+  type            RequestType
+  status          RequestStatus  @default(PENDING)
+  priority        RequestPriority @default(NORMAL)
+
+  // Request Details
+  title           String
+  description     String?
+  requestData     Json           // Type-specific data
+
+  // Response
+  responderId     String?        // Parent who responded
+  responder       User?          @relation("RequestReceiver", fields: [responderId], references: [id])
+  responseReason  String?
+  respondedAt     DateTime?
+
+  // Timing
+  requestedBy     String
+  requester       User           @relation("RequestSender", fields: [requestedBy], references: [id])
+  requestedAt     DateTime       @default(now())
+  expiresAt       DateTime?
+
+  // Notification
+  notificationSent Boolean       @default(false)
+  notificationSentAt DateTime?
+
+  @@index([familyId, status])
+  @@index([childProfileId, status])
+  @@index([status])
+  @@index([expiresAt])
+  @@map("requests")
+}
+
+// ============================================================================
+// CONTENT FILTERING & DNS (Sprint 6)
+// ============================================================================
+
+enum ContentCategory {
+  MALWARE
+  PHISHING
+  ADULT
+  VIOLENCE
+  GAMBLING
+  DRUGS
+  HATE_SPEECH
+  SOCIAL_MEDIA
+  GAMING
+  STREAMING
+  SHOPPING
+  NEWS
+  EDUCATION
+}
+
+model DnsBlocklist {
+  id          String           @id @default(uuid())
+  domain      String           @unique
+  category    ContentCategory
+  severity    Int              @default(5) // 1-10
+  source      String           // Blocklist provider
+
+  isActive    Boolean          @default(true)
+  addedAt     DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  @@index([domain])
+  @@index([category])
+  @@map("dns_blocklists")
+}
+
+model DnsWhitelist {
+  id          String    @id @default(uuid())
+  familyId    String
+  domain      String
+  reason      String?
+
+  addedBy     String    // User ID
+  addedAt     DateTime  @default(now())
+
+  @@unique([familyId, domain])
+  @@index([familyId])
+  @@map("dns_whitelists")
+}
+
+model DnsBlacklist {
+  id          String    @id @default(uuid())
+  familyId    String
+  domain      String
+  reason      String?
+
+  addedBy     String    // User ID
+  addedAt     DateTime  @default(now())
+
+  @@unique([familyId, domain])
+  @@index([familyId])
+  @@map("dns_blacklists")
+}
+
+model DnsQueryLog {
+  id              BigInt    @id @default(autoincrement())
+  timestamp       DateTime  @default(now())
+
+  deviceId        String
+  childProfileId  String
+
+  domainHash      String    // Hashed for privacy
+  wasBlocked      Boolean
+  blockReason     String?
+  category        ContentCategory?
+
+  responseTime    Int       // Milliseconds
+
+  @@index([timestamp])
+  @@index([deviceId, timestamp])
+  @@index([childProfileId, timestamp])
+  @@map("dns_query_logs")
+}
+
+// ============================================================================
+// BILLING & SUBSCRIPTIONS (Sprint 7)
+// ============================================================================
+
+enum SubscriptionTier {
+  FREE
+  PREMIUM
+  FAMILY
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  TRIALING
+  PAST_DUE
+  CANCELLED
+  EXPIRED
+}
+
+model BillingCustomer {
+  id                String              @id @default(uuid())
+  userId            String              @unique
+  user              User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  stripeCustomerId  String              @unique
+
+  // Billing Info
+  email             String
+  name              String?
+
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+
+  // Relations
+  subscriptions     FamilySubscription[]
+  invoices          Invoice[]
+  paymentMethods    PaymentMethod[]
+
+  @@index([stripeCustomerId])
+  @@map("billing_customers")
+}
+
+model FamilySubscription {
+  id                  String              @id @default(uuid())
+  familyId            String
+  family              Family              @relation(fields: [familyId], references: [id], onDelete: Cascade)
+  customerId          String
+  customer            BillingCustomer     @relation(fields: [customerId], references: [id])
+
+  tier                SubscriptionTier
+  status              SubscriptionStatus
+
+  stripeSubscriptionId String            @unique
+  stripePriceId       String
+
+  // Billing Period
+  currentPeriodStart  DateTime
+  currentPeriodEnd    DateTime
+
+  // Trial
+  trialStart          DateTime?
+  trialEnd            DateTime?
+
+  // Cancellation
+  cancelAtPeriodEnd   Boolean            @default(false)
+  canceledAt          DateTime?
+  cancellationReason  String?
+
+  // Metadata
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  @@index([familyId])
+  @@index([customerId])
+  @@index([status])
+  @@map("family_subscriptions")
+}
+
+model Invoice {
+  id                String          @id @default(uuid())
+  customerId        String
+  customer          BillingCustomer @relation(fields: [customerId], references: [id])
+
+  stripeInvoiceId   String          @unique
+
+  // Amount
+  amountDue         Int             // In cents
+  amountPaid        Int
+  currency          String          @default("usd")
+
+  // Status
+  status            String          // paid, open, void, uncollectible
+
+  // Dates
+  periodStart       DateTime
+  periodEnd         DateTime
+  dueDate           DateTime?
+  paidAt            DateTime?
+
+  // Invoice Data
+  invoiceUrl        String?
+  invoicePdf        String?
+
+  createdAt         DateTime        @default(now())
+
+  @@index([customerId])
+  @@index([status])
+  @@map("invoices")
+}
+
+model PaymentMethod {
+  id                String          @id @default(uuid())
+  customerId        String
+  customer          BillingCustomer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  stripePaymentMethodId String      @unique
+
+  type              String          // card, bank_account, etc.
+
+  // Card Info (if type = card)
+  cardBrand         String?
+  cardLast4         String?
+  cardExpMonth      Int?
+  cardExpYear       Int?
+
+  isDefault         Boolean         @default(false)
+
+  createdAt         DateTime        @default(now())
+
+  @@index([customerId])
+  @@map("payment_methods")
+}
+
+// ============================================================================
+// LOCATION & GEOFENCING (Sprint 8)
+// ============================================================================
+
+enum GeofenceType {
+  SAFE_ZONE
+  RESTRICTED_ZONE
+  ALERT_ZONE
+}
+
+model Geofence {
+  id              String        @id @default(uuid())
+  familyId        String
+  family          Family        @relation(fields: [familyId], references: [id], onDelete: Cascade)
+
+  name            String
+  description     String?
+  type            GeofenceType
+
+  // Location (using PostGIS in production)
+  centerLatitude  Float
+  centerLongitude Float
+  radiusMeters    Int
+
+  // Polygon support (stored as JSON for now, use PostGIS geography in production)
+  polygon         Json?
+
+  // Schedule
+  isActive        Boolean       @default(true)
+  activeSchedule  Json?         // Time-based activation
+
+  // Alerts
+  alertOnEntry    Boolean       @default(false)
+  alertOnExit     Boolean       @default(false)
+
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  alerts          GeofenceAlert[]
+
+  @@index([familyId])
+  @@map("geofences")
+}
+
+model LocationHistory {
+  id              BigInt        @id @default(autoincrement())
+  timestamp       DateTime      @default(now())
+
+  deviceId        String
+  device          Device        @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  childProfileId  String
+  childProfile    ChildProfile  @relation(fields: [childProfileId], references: [id], onDelete: Cascade)
+
+  latitude        Float
+  longitude       Float
+  accuracy        Float         // In meters
+  altitude        Float?
+  speed           Float?        // In m/s
+  heading         Float?        // In degrees
+
+  // Context
+  batteryLevel    Int?
+  activityType    String?       // walking, driving, stationary
+
+  @@index([deviceId, timestamp])
+  @@index([childProfileId, timestamp])
+  @@index([timestamp])
+  @@map("location_history")
+}
+
+model GeofenceAlert {
+  id              String      @id @default(uuid())
+  geofenceId      String
+  geofence        Geofence    @relation(fields: [geofenceId], references: [id], onDelete: Cascade)
+  childProfileId  String
+
+  alertType       String      // ENTERED, EXITED
+  latitude        Float
+  longitude       Float
+
+  notificationSent Boolean    @default(false)
+  acknowledgedAt  DateTime?
+
+  createdAt       DateTime    @default(now())
+
+  @@index([geofenceId])
+  @@index([createdAt])
+  @@map("geofence_alerts")
+}
+
+model SosAlert {
+  id              String      @id @default(uuid())
+  childProfileId  String
+  deviceId        String
+
+  latitude        Float
+  longitude       Float
+  accuracy        Float
+
+  message         String?
+
+  acknowledgedAt  DateTime?
+  acknowledgedBy  String?     // User ID
+
+  createdAt       DateTime    @default(now())
+
+  @@index([childProfileId])
+  @@index([createdAt])
+  @@map("sos_alerts")
+}
+
+// ============================================================================
+// TAMPER DETECTION (Sprint 9)
+// ============================================================================
+
+enum TamperIncidentType {
+  ROOT_DETECTION
+  JAILBREAK_DETECTION
+  TIME_MANIPULATION
+  UNINSTALL_ATTEMPT
+  VPN_INTERFERENCE
+  MOCK_LOCATION
+  APP_TAMPERING
+  POLICY_BYPASS
+}
+
+enum TamperSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum TamperStatus {
+  DETECTED
+  INVESTIGATING
+  RESOLVED
+  FALSE_POSITIVE
+}
+
+model TamperIncident {
+  id              String              @id @default(uuid())
+  deviceId        String
+  device          Device              @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  type            TamperIncidentType
+  severity        TamperSeverity
+  status          TamperStatus        @default(DETECTED)
+
+  description     String
+  evidenceData    Json                // Technical details
+
+  // Response
+  autoRemediation Boolean             @default(false)
+  remediationAction String?
+
+  // Escalation
+  parentNotified  Boolean             @default(false)
+  notifiedAt      DateTime?
+
+  resolvedAt      DateTime?
+  resolvedBy      String?             // User ID
+  resolutionNotes String?
+
+  detectedAt      DateTime            @default(now())
+
+  @@index([deviceId])
+  @@index([type])
+  @@index([severity])
+  @@index([status])
+  @@index([detectedAt])
+  @@map("tamper_incidents")
+}
+
+// ============================================================================
+// NOTIFICATIONS (Cross-cutting)
+// ============================================================================
+
+enum NotificationType {
+  REQUEST_PENDING
+  REQUEST_APPROVED
+  REQUEST_REJECTED
+  POLICY_VIOLATION
+  GEOFENCE_ALERT
+  SOS_ALERT
+  TAMPER_DETECTED
+  SUBSCRIPTION_EXPIRED
+  DEVICE_OFFLINE
+}
+
+enum NotificationChannel {
+  PUSH
+  EMAIL
+  SMS
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+  DELIVERED
+  FAILED
+  READ
+}
+
+model Notification {
+  id              String              @id @default(uuid())
+  recipientId     String              // User ID
+
+  type            NotificationType
+  channel         NotificationChannel
+  status          NotificationStatus  @default(PENDING)
+
+  title           String
+  body            String
+  data            Json?               // Additional data
+
+  // Delivery
+  sentAt          DateTime?
+  deliveredAt     DateTime?
+  readAt          DateTime?
+
+  // External IDs
+  fcmMessageId    String?
+  apnsMessageId   String?
+  emailMessageId  String?
+
+  // Error Handling
+  errorMessage    String?
+  retryCount      Int                 @default(0)
+
+  createdAt       DateTime            @default(now())
+
+  @@index([recipientId, status])
+  @@index([type])
+  @@index([createdAt])
+  @@map("notifications")
+}
+
+model DeviceToken {
+  id              String          @id @default(uuid())
+  userId          String
+
+  platform        DevicePlatform
+  token           String          @unique
+
+  isActive        Boolean         @default(true)
+  lastUsedAt      DateTime?
+
+  createdAt       DateTime        @default(now())
+
+  @@index([userId])
+  @@index([token])
+  @@map("device_tokens")
+}
+
+// ============================================================================
+// COMPLIANCE & SECURITY (Sprint 12)
+// ============================================================================
+
+enum AuditAction {
+  CREATE
+  READ
+  UPDATE
+  DELETE
+  LOGIN
+  LOGOUT
+  EXPORT
+  CONSENT_GRANTED
+  CONSENT_REVOKED
+  DATA_DELETED
+}
+
+model AuditLog {
+  id              BigInt      @id @default(autoincrement())
+  timestamp       DateTime    @default(now())
+
+  userId          String?
+  user            User?       @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  action          AuditAction
+  resourceType    String      // users, policies, families, etc.
+  resourceId      String?
+
+  // Details
+  ipAddress       String?
+  userAgent       String?
+  changes         Json?       // Before/after for updates
+  metadata        Json?
+
+  @@index([userId, timestamp])
+  @@index([action, timestamp])
+  @@index([timestamp])
+  @@map("audit_logs")
+}
+
+enum ConsentType {
+  TERMS_OF_SERVICE
+  PRIVACY_POLICY
+  COPPA_PARENTAL
+  DATA_PROCESSING
+  MARKETING
+}
+
+model ConsentRecord {
+  id              String      @id @default(uuid())
+  userId          String
+  user            User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  consentType     ConsentType
+  version         String      // Version of the document
+
+  granted         Boolean
+  grantedAt       DateTime?
+  revokedAt       DateTime?
+
+  // For COPPA
+  childProfileId  String?     // If consent is for a child
+
+  ipAddress       String?
+  userAgent       String?
+
+  createdAt       DateTime    @default(now())
+
+  @@index([userId])
+  @@index([consentType])
+  @@map("consent_records")
+}
+
+enum DataExportStatus {
+  REQUESTED
+  PROCESSING
+  COMPLETED
+  FAILED
+  EXPIRED
+}
+
+model DataExport {
+  id              String            @id @default(uuid())
+  userId          String
+  user            User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  status          DataExportStatus  @default(REQUESTED)
+
+  // Export Details
+  format          String            @default("json") // json, csv
+  includeChildren Boolean           @default(true)
+
+  // File
+  fileUrl         String?
+  fileSizeBytes   BigInt?
+  expiresAt       DateTime?
+
+  // Processing
+  requestedAt     DateTime          @default(now())
+  processedAt     DateTime?
+  downloadedAt    DateTime?
+
+  errorMessage    String?
+
+  @@index([userId])
+  @@index([status])
+  @@map("data_exports")
+}
+
+// ============================================================================
+// SYSTEM CONFIGURATION
+// ============================================================================
+
+model SystemConfig {
+  id              String    @id @default(uuid())
+  key             String    @unique
+  value           Json
+  description     String?
+
+  isEncrypted     Boolean   @default(false)
+
+  updatedAt       DateTime  @updatedAt
+  updatedBy       String?   // User ID or 'SYSTEM'
+
+  @@map("system_config")
+}
+
+model JobQueue {
+  id              String    @id @default(uuid())
+  jobType         String
+  jobData         Json
+
+  status          String    @default("pending") // pending, processing, completed, failed
+  priority        Int       @default(0)
+
+  attempts        Int       @default(0)
+  maxAttempts     Int       @default(3)
+
+  scheduledFor    DateTime?
+  startedAt       DateTime?
+  completedAt     DateTime?
+
+  error           String?
+  result          Json?
+
+  createdAt       DateTime  @default(now())
+
+  @@index([status, priority])
+  @@index([jobType])
+  @@map("job_queue")
+}

@@ -1,0 +1,194 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vpn-gateway
+  namespace: parentguard
+  labels:
+    app: vpn-gateway
+    tier: network
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: vpn-gateway
+  template:
+    metadata:
+      labels:
+        app: vpn-gateway
+        tier: network
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9586"
+    spec:
+      serviceAccountName: vpn-gateway
+      hostNetwork: false
+      securityContext:
+        sysctls:
+          - name: net.ipv4.ip_forward
+            value: "1"
+          - name: net.ipv6.conf.all.forwarding
+            value: "1"
+      containers:
+        - name: wireguard
+          image: vpn-gateway:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            capabilities:
+              add:
+                - NET_ADMIN
+                - SYS_MODULE
+            privileged: false
+          ports:
+            - name: wireguard
+              containerPort: 51820
+              protocol: UDP
+            - name: management
+              containerPort: 51821
+              protocol: TCP
+            - name: metrics
+              containerPort: 9586
+              protocol: TCP
+          env:
+            - name: WG_HOST
+              value: "vpn.parentguard.com"
+            - name: WG_DEFAULT_DNS
+              value: "dns-resolver.parentguard.svc.cluster.local"
+            - name: WG_ALLOWED_IPS
+              value: "0.0.0.0/0,::/0"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: database-credentials
+                  key: url
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: redis-credentials
+                  key: url
+          resources:
+            requests:
+              cpu: 1000m
+              memory: 1Gi
+            limits:
+              cpu: 2000m
+              memory: 2Gi
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - wg show wg0 | grep -q interface
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            tcpSocket:
+              port: management
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: wireguard-config
+              mountPath: /etc/wireguard
+            - name: modules
+              mountPath: /lib/modules
+              readOnly: true
+      volumes:
+        - name: wireguard-config
+          secret:
+            secretName: wireguard-config
+            defaultMode: 0600
+        - name: modules
+          hostPath:
+            path: /lib/modules
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vpn-gateway
+  namespace: parentguard
+  labels:
+    app: vpn-gateway
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
+    service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
+    external-dns.alpha.kubernetes.io/hostname: "vpn.parentguard.com"
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  ports:
+    - port: 51820
+      targetPort: wireguard
+      protocol: UDP
+      name: wireguard
+  selector:
+    app: vpn-gateway
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vpn-management
+  namespace: parentguard
+  labels:
+    app: vpn-gateway
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: management
+      protocol: TCP
+      name: http
+  selector:
+    app: vpn-gateway
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vpn-gateway
+  namespace: parentguard
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/parentguard-vpn-gateway-irsa
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: vpn-gateway
+  namespace: parentguard
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: vpn-gateway
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Pods
+      pods:
+        metric:
+          name: wireguard_active_connections
+        target:
+          type: AverageValue
+          averageValue: "500"
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: vpn-gateway
+  namespace: parentguard
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: vpn-gateway
